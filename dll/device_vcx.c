@@ -58,7 +58,7 @@
 #define VCX_OUTER_MARKER 0xA567A567u
 #define VCX_PASSTHRU_ID 0xDFB986A5u
 #define VCX_LICENSE_REFRESH_MS 240000u
-#define VCX_MAX_FILTERS  16
+#define VCX_MAX_FILTERS  64
 #define VCX_FILTER_MAXLEN 32
 /* Command 0x48 record: [count] then per filter [slot type flag size] + arrays.
  * The slot byte is the firmware slot index (pfilter_list_add reduces it %64)
@@ -2815,19 +2815,20 @@ static uint8_t uart_pin_default(void)
     return VCX_UART_PIN_KLINE;
 }
 
-/* Rewrite the device filter table after a removal: re-send every cached record
+/* Replay only shifted records after removal. Slots before first are unchanged.
+ * Send each shifted record
  * at its (possibly shifted) host index, then delete the slots the shift left
  * behind.  FILTINIT with mode 1 only sets the filter mode -- pfilter_list_set
  * (0x08019E22) clears the slots for mode 2 alone -- so a vacated slot stays
  * live until a size-0 record (pfilter_list_add's delete, 0x08019E58) clears it.
  * prev_n is the record count before the removal. */
-static long filters_replay(uint8_t chan, int prev_n)
+static long filters_replay(uint8_t chan, int first, int prev_n)
 {
     uint8_t one = 0x01;
     long st = vcx_xact(0x00, VCX_OP_FILTINIT, chan, &one, 1, NULL, NULL, 0);
     if (st < 0) return -1;
     if (st != VCX_STATUS_OK) return ERR_FAILED;
-    for (int i = 0; i < s_filt_n[chan]; i++) {
+    for (int i = first; i < s_filt_n[chan]; i++) {
         s_filt[chan][i][VCX_FILT_SLOT_BYTE] = (uint8_t)i;
         st = vcx_xact(0x00, VCX_OP_ADDFILT, chan, s_filt[chan][i],
                       (uint16_t)s_filt_len[chan][i], NULL, NULL, 0);
@@ -3207,7 +3208,7 @@ static long do_stop_filter(const uint8_t *p)
         s_filt_id[chan][i - 1] = s_filt_id[chan][i];
     }
     s_filt_n[chan]--;
-    return filters_replay(chan, s_filt_n[chan] + 1);
+    return filters_replay(chan, at, s_filt_n[chan] + 1);
 }
 
 static long do_clear_filters(uint32_t wire_id)
@@ -3220,7 +3221,7 @@ static long do_clear_filters(uint32_t wire_id)
     LeaveCriticalSection(&s_chan);
     int prev_n = s_filt_n[chan];
     s_filt_n[chan] = 0;
-    return filters_replay(chan, prev_n);
+    return filters_replay(chan, 0, prev_n);
 }
 
 /* Firmware-native periodic timers, recovered on 2026-08-30 from a vendor capture.
