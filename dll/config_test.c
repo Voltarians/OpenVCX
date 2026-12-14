@@ -13,7 +13,7 @@ static long params_result;
 static uint8_t params[1024];
 /* Filter-table traffic: every FILTINIT/ADDFILT payload, in wire order. */
 static int filt_ops;
-static uint8_t filt_op[32], filt_rec[32][VCX_FILTER_MAXLEN]; static int filt_len[32];
+static uint8_t filt_op[66], filt_rec[66][VCX_FILTER_MAXLEN]; static int filt_len[66];
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); failures++; } } while (0)
 static long config_test_xact(uint8_t op, uint8_t ch, const uint8_t *p, int n)
 {
@@ -22,7 +22,7 @@ static long config_test_xact(uint8_t op, uint8_t ch, const uint8_t *p, int n)
     if (op == VCX_OP_PARAMS) {
         param_len = n; memcpy(params, p, n); return params_result;
     }
-    if ((op == VCX_OP_FILTINIT || op == VCX_OP_ADDFILT) && filt_ops < 32 &&
+    if ((op == VCX_OP_FILTINIT || op == VCX_OP_ADDFILT) && filt_ops < 66 &&
         n <= VCX_FILTER_MAXLEN) {
         filt_op[filt_ops] = op; filt_len[filt_ops] = n; memcpy(filt_rec[filt_ops], p, n);
         filt_ops++;
@@ -220,6 +220,53 @@ int main(void)
         CHECK(do_clear_filters(1) == 0); CHECK(s_filt_n[0] == 0);
         CHECK(filt_ops == 4 && filt_op[0] == VCX_OP_FILTINIT);
         CHECK(del_record(1, 0)); CHECK(del_record(2, 1)); CHECK(del_record(3, 2));
+    }
+    /* Exercise every removal position with 1..64 device-backed CAN filters.
+     * Capture a spare operation so an extra replay cannot silently pass. */
+    for (int count = 1; count <= 64; ++count) {
+        for (int at = 0; at < count; ++at) {
+            uint8_t req[26] = {0}, resp[4] = {0}, stop[8];
+            uint32_t ids[64];
+            uint16_t rl = 0;
+            channel(J2534_CAN);
+            filt_ops = 0;
+            wr32le(req, 1); wr32le(req + 4, J2534_PASS_FILTER);
+            req[12] = req[14] = 4;
+            req[20] = 7; req[21] = 0xff; req[24] = 3;
+            for (int i = 0; i < count; ++i) {
+                req[25] = (uint8_t)i;
+                CHECK(do_filter(req, sizeof(req), resp, &rl, sizeof(resp)) == 0);
+                CHECK(rl == 4 && filt_rec[i][1] == i);
+                ids[i] = rd32le(resp);
+            }
+            if (count == 64) {
+                req[25] = 64;
+                CHECK(do_filter(req, sizeof(req), resp, &rl, sizeof(resp)) == ERR_EXCEEDED_LIMIT);
+            }
+            CHECK(filt_ops == count);
+            wr32le(stop, 1); wr32le(stop + 4, ids[at]);
+            filt_ops = 0;
+            CHECK(do_stop_filter(stop) == 0);
+            CHECK(filt_ops == count - at + 1 && filt_op[0] == VCX_OP_FILTINIT);
+            CHECK(s_filt_n[0] == count - 1);
+            for (int i = 0; i < count - 1; ++i) {
+                CHECK(s_filt_id[0][i] == ids[i + (i >= at)]);
+                if (i < at) continue;
+                int op = i - at + 1;
+                CHECK(filt_op[op] == VCX_OP_ADDFILT && filt_len[op] == 13);
+                CHECK(filt_rec[op][1] == i && filt_rec[op][8] == i + 1);
+            }
+            CHECK(del_record(count - at, count - 1));
+            CHECK(do_stop_filter(stop) == ERR_INVALID_FILTER_ID);
+            filt_ops = 0;
+            req[25] = (uint8_t)at;
+            CHECK(do_filter(req, sizeof(req), resp, &rl, sizeof(resp)) == 0);
+            CHECK(filt_ops == 1 && filt_rec[0][1] == count - 1);
+            filt_ops = 0;
+            CHECK(do_clear_filters(1) == 0 && s_filt_n[0] == 0);
+            CHECK(filt_ops == count + 1);
+            for (int i = 0; i < count; ++i) CHECK(del_record(i + 1, i));
+        }
     }
     /* PASS records carry pattern then mask, the order the firmware reads
      * (list_msg, mask_msg).  Honda HDS: 29-bit mask FF FF FF 00, pattern 18 DA F1 00. */
